@@ -123,6 +123,8 @@ auto-detection:
   (`sw`, `man`, and others like `sw64`, `books`, `src`, `cmplrs_sw`). Each is a
   sibling file `<product>.<image>` and is routed and offset-tracked separately.
   Compressed payloads (`cmpsize`) are inflated as LZW `.Z`.
+- Uppercase `X` entries describe removals. They are counted but not applied:
+  extracting images does not reproduce the installer's removal operations.
 - **IRIX 3** archives have no header magic: entry data starts at offset 2 with
   no per-entry header. Symlinks in the index are not recreated, and sync or path
   problems are warned about and skipped rather than fatal.
