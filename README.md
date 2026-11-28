@@ -78,6 +78,14 @@ Options:
   name with `-o`). Data archives are auto-discovered next to each idb.
 - `-o`, `--out DIR` — output directory. Omit it to run in verify-only mode,
   which checks that every entry lines up with its archive but writes nothing.
+- `--verify-checksums` — check a single IDB's file payloads against its `sum()`
+  and uncompressed `size()` fields, without extracting them. For example,
+  `sgix.py --verify-checksums eoe.idb`. Data archives are auto-discovered; a
+  missing archive, checksum, size, or mismatch produces a nonzero exit status.
+  Compressed payloads must be decoded, and checksum calculation can
+  take time. The algorithm has been checked against samples of IRIX 3.3, 4.0.5,
+  5.1.1, 5.3 and 6.5 media; not every release has been tested. This is a
+  corruption check, not a signature or proof of origin.
 - `-v`, `--verbose` — emit a detailed trace (entry parsing, offset math, and
   per-file extraction steps).
 - `--idb`, `--sw`, `--man` — name archives explicitly, overriding suffix

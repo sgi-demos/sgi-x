@@ -7,6 +7,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -28,13 +29,14 @@ class Entry:
     user: str = ""
     group: str = ""
     path: str = ""
-    sum: int = 0
+    sum: Optional[int] = None  # absent differs from a valid zero checksum
     size: int = 0
     cmpsize: int = 0
     offset: int = 0
     symval: str = ""
     archive: str = ""   # routing tag from the idb: 'sw', 'man', or '' if absent
     status: str = ""    # transient extraction outcome, for the summary report
+    has_size: bool = False  # distinguish a missing size from an empty file
 
 
 @dataclass
@@ -177,6 +179,7 @@ def _parse_entry(line: bytes, verbose: bool) -> Optional[Entry]:
             e.sum = int(value.strip(b'"'))
         elif key == b'size':
             e.size = int(value.strip(b'"'))
+            e.has_size = True
         elif key == b'cmpsize':
             e.cmpsize = int(value.strip(b'"'))
         elif key == b'symval':
@@ -286,7 +289,66 @@ def _copy_n(src, dst, n: int, chunk: int = 1 << 16) -> None:
         n -= len(buf)
 
 
-def _extract_file(e: Entry, src, dest: str, fmt: Format, verbose: bool) -> None:
+def _bsd_sum(src, length: Optional[int] = None) -> tuple[int, int]:
+    """IRIX IDB sum(): 16-bit BSD rotating checksum over uncompressed bytes.
+
+    If length is supplied, read exactly that many bytes from an archive stream.
+    Otherwise read to EOF (for a decoded temporary file). Return sum and size.
+    """
+    checksum = 0
+    size = 0
+    while length is None or size < length:
+        buf = src.read(1 << 16 if length is None else min(1 << 16, length - size))
+        if not buf:
+            if length is not None:
+                raise EOFError(f"short read: wanted {length}, got {size}")
+            break
+        for byte in buf:
+            checksum = ((checksum >> 1) | ((checksum & 1) << 15))
+            checksum = (checksum + byte) & 0xffff
+        size += len(buf)
+    return checksum, size
+
+
+def _check_file(e: Entry, src, fmt: Format) -> None:
+    """Check one aligned payload without writing to the extraction directory."""
+    if e.sum is None:
+        e.status = 'checksum-missing'
+        print(f"skip (no IDB checksum): {e.path}", file=sys.stderr)
+        return
+    if not e.has_size:
+        e.status = 'size-missing'
+        print(f"skip (no IDB size): {e.path}", file=sys.stderr)
+        return
+    if e.cmpsize > 0 or (fmt.inline_gzip_z and e.path.endswith('.z')):
+        # The decompressors require a real file descriptor for subprocesses.
+        # TemporaryFile is removed on close, including after decoder failure.
+        with tempfile.TemporaryFile() as decoded:
+            if e.cmpsize > 0:
+                _decompress_lzw(src, e.cmpsize, decoded)
+            else:
+                _run_pipe(['gzip', '-d'], src, e.size, decoded)
+            decoded.seek(0)
+            checksum, size = _bsd_sum(decoded)
+    else:
+        checksum, size = _bsd_sum(src, e.size)
+    # In the inline-gzip layout size describes the stored compressed bytes;
+    # otherwise it describes the uncompressed content to be checked.
+    inline_gzip = fmt.inline_gzip_z and e.cmpsize == 0 and e.path.endswith('.z')
+    if not inline_gzip and size != e.size:
+        e.status = 'size-mismatch'
+        print(f"skip (size mismatch): {e.path}: expected {e.size}, got {size}",
+              file=sys.stderr)
+    elif checksum != e.sum:
+        e.status = 'checksum-mismatch'
+        print(f"skip (checksum mismatch): {e.path}: expected {e.sum}, got {checksum}",
+              file=sys.stderr)
+    else:
+        e.status = 'ok'
+
+
+def _extract_file(e: Entry, src, dest: str, fmt: Format, verbose: bool,
+                  check_sums: bool = False) -> None:
     if verbose:
         vprint("extractFile ", dest)
     if dest and os.path.lexists(dest):
@@ -310,6 +372,9 @@ def _extract_file(e: Entry, src, dest: str, fmt: Format, verbose: bool) -> None:
             print("seek failure!", file=sys.stderr)  # Go: builtin print() -> stderr
         else:
             print(f"skip (sync mismatch): {e.path}", file=sys.stderr)
+        return
+    if check_sums:
+        _check_file(e, src, fmt)
         return
     if not dest:
         e.status = 'ok'     # verify-only: sync checked, nothing written
@@ -368,7 +433,7 @@ def _extract_link(e: Entry, dest: str, fmt: Format) -> None:
 
 
 def _extract_entry(e: Entry, src, outdir: str, fmt: Format,
-                   archive: str, verbose: bool) -> None:
+                   archive: str, verbose: bool, check_sums: bool = False) -> None:
     if e.ty == 'f' and fmt.split_archives:
         if _component(e, fmt) != archive:
             if verbose:
@@ -394,7 +459,7 @@ def _extract_entry(e: Entry, src, outdir: str, fmt: Format,
         if parent:
             os.makedirs(parent, exist_ok=True)
     if e.ty == 'f':
-        _extract_file(e, src, dest, fmt, verbose)
+        _extract_file(e, src, dest, fmt, verbose, check_sums)
     elif e.ty == 'd':
         _extract_dir(dest, verbose)
         e.status = 'dir'
@@ -409,7 +474,8 @@ def _extract_entry(e: Entry, src, outdir: str, fmt: Format,
 
 
 def extract(entries: list[Entry], sources: list[tuple[str, str]],
-            outdir: str, fmt: Format, verbose: bool = False) -> None:
+            outdir: str, fmt: Format, verbose: bool = False,
+            check_sums: bool = False) -> None:
     """sources: list of (archive-image, filepath) to read, in pass order."""
     global _symlinks_blocked
     _symlinks_blocked = False
@@ -421,7 +487,7 @@ def extract(entries: list[Entry], sources: list[tuple[str, str]],
         with open(path_, 'rb') as src:
             for e in entries:
                 try:
-                    _extract_entry(e, src, outdir, fmt, archive, verbose)
+                    _extract_entry(e, src, outdir, fmt, archive, verbose, check_sums)
                 except FileExistsError as ex:
                     # A path component needed as a directory already exists as a
                     # file -- on a case-insensitive filesystem this is the
@@ -457,13 +523,17 @@ def extract(entries: list[Entry], sources: list[tuple[str, str]],
 
 def _summarize(idb: str, entries: list[Entry], missing: list[str],
                fmt: Format, extracted: bool = True, elapsed: float = 0.0,
-               log_path: str = '') -> None:
+               log_path: str = '', check_sums: bool = False) -> None:
     files = [e for e in entries if e.ty == 'f']
     dirs = [e for e in entries if e.ty == 'd']
     links = [e for e in entries if e.ty == 'l']
 
     ok = sum(1 for e in files if e.status in ('ok', 'exists'))
     sync = sum(1 for e in files if e.status == 'sync-mismatch')
+    badsum = sum(1 for e in files if e.status == 'checksum-mismatch')
+    badsize = sum(1 for e in files if e.status == 'size-mismatch')
+    nosum = sum(1 for e in files if e.status == 'checksum-missing')
+    nosize = sum(1 for e in files if e.status == 'size-missing')
     # A file with no status was never reached: its archive image was missing,
     # or a hard error stopped extraction before it.
     noarch = sum(1 for e in files if e.status == '')
@@ -478,7 +548,7 @@ def _summarize(idb: str, entries: list[Entry], missing: list[str],
     werr = sum(1 for e in entries if e.status == 'write-error')
 
     name = os.path.basename(idb)
-    verb = 'extracted' if extracted else 'verified'
+    verb = 'extracted' if extracted else ('checksum-verified' if check_sums else 'verified')
     lines = [f"{name}: {ok}/{len(files)} files {verb} ({pct:.0f}%)"]
 
     # Only list non-empty "didn't extract" categories, to keep it terse.
@@ -490,10 +560,19 @@ def _summarize(idb: str, entries: list[Entry], missing: list[str],
             notes.append(f"not reached: {noarch} (stopped early?)")
     if sync:
         notes.append(f"sync mismatch: {sync}")
+    if badsum:
+        notes.append(f"checksum mismatch: {badsum}")
+    if badsize:
+        notes.append(f"size mismatch: {badsize}")
+    if nosum:
+        notes.append(f"no IDB checksum: {nosum}")
+    if nosize:
+        notes.append(f"no IDB size: {nosize}")
     if werr:
         notes.append(f"write error: {werr} (e.g. illegal filename on Windows)")
     if notes:
-        lines.append(f"  not extracted: {'; '.join(notes)}")
+        label = 'not verified' if check_sums else 'not extracted'
+        lines.append(f"  {label}: {'; '.join(notes)}")
     if links:
         seg = f"  symlinks: {link_ok} created"
         if link_skip:
@@ -549,7 +628,7 @@ def _classify_positional(args: list[str]) -> tuple[Optional[str], Optional[str],
 
 def run_one(idb: str, sw: Optional[str], man: Optional[str],
             outdir: str, irix: Optional[int], verbose: bool,
-            log_path: str) -> int:
+            log_path: str, check_sums: bool = False) -> int:
     """Extract a single .idb into outdir, which the caller has already created.
 
     outdir == '' means verify-only (or, with no archives, parse-and-count).
@@ -606,7 +685,7 @@ def run_one(idb: str, sw: Optional[str], man: Optional[str],
         explicit['man'] = man
 
     # Bare `.idb` with no output dir and no named archive: just report the count.
-    if not outdir and not explicit:
+    if not outdir and not explicit and not check_sums:
         if not verbose:
             print(f'parsed {len(entries)} entries from {idb}')
         return 0
@@ -649,16 +728,18 @@ def run_one(idb: str, sw: Optional[str], man: Optional[str],
     err = None
     t0 = time.monotonic()
     try:
-        extract(entries, sources, outdir or '', fmt, verbose)
+        extract(entries, sources, outdir or '', fmt, verbose, check_sums)
     except (OSError, RuntimeError, EOFError) as ex:
         err = ex  # report after the summary, so the summary always prints
     elapsed = time.monotonic() - t0
 
     _summarize(idb, entries, missing, fmt, extracted=bool(outdir),
-               elapsed=elapsed, log_path=log_path)
+               elapsed=elapsed, log_path=log_path, check_sums=check_sums)
 
     if err:
         print(f'error: {err}', file=sys.stderr)
+        return 1
+    if check_sums and any(e.ty == 'f' and e.status != 'ok' for e in entries):
         return 1
     return 0
 
@@ -741,9 +822,15 @@ def main(argv: list[str]) -> int:
     p.add_argument('--man', help='.man data archive (IRIX 3 only)')
     p.add_argument('-o', '--out', help='output directory (omit to verify only)')
     p.add_argument('-v', '--verbose', action='store_true')
+    p.add_argument('--verify-checksums', action='store_true',
+                   help='verify uncompressed payloads against IDB sum() and size; '
+                        'write no output (single IDB only)')
     p.add_argument('files', nargs='*',
                    help='positional files matched by suffix; non-matching arg is outdir')
     ns = p.parse_args(argv)
+
+    if ns.verify_checksums and (ns.recursive is not None or ns.out):
+        p.error('--verify-checksums requires a single IDB and no output directory')
 
     # Recursive sweep: auto-discovery + auto output naming, driven by -r DIR.
     if ns.recursive is not None:
@@ -754,6 +841,9 @@ def main(argv: list[str]) -> int:
     sw = ns.sw or sw
     man = ns.man or man
     outdir = ns.out or outdir
+
+    if ns.verify_checksums and outdir:
+        p.error('--verify-checksums cannot be combined with an output directory')
 
     if not idb:
         print('error: no .idb file specified', file=sys.stderr)
@@ -769,7 +859,8 @@ def main(argv: list[str]) -> int:
 
     # One log per output directory: "<output_dir>.log" beside the directory.
     log_path = (os.path.normpath(outdir) + '.log') if outdir else ''
-    return run_one(idb, sw, man, outdir or '', ns.irix, ns.verbose, log_path)
+    return run_one(idb, sw, man, outdir or '', ns.irix, ns.verbose, log_path,
+                   ns.verify_checksums)
 
 
 if __name__ == '__main__':
