@@ -142,7 +142,8 @@ def _parse_entry(line: bytes, verbose: bool) -> Optional[Entry]:
     f, line = _split_field(line)
     if not f or f[0] == 0:
         return None
-    if len(f) != 1 or not (0x61 <= f[0] <= 0x7a):
+    # Uppercase X records removal metadata and has no payload in the archive.
+    if len(f) != 1 or not (0x61 <= f[0] <= 0x7a or f == b'X'):
         raise ValueError(f"invalid type: {f!r}")
     e = Entry(ty=f.decode())
     f, line = _split_field(line)
@@ -376,6 +377,10 @@ def _extract_entry(e: Entry, src, outdir: str, fmt: Format,
             return
         if verbose:
             vprint("extract ", e.path)
+    if e.ty == 'X':
+        # This is an extractor, not inst: never remove an existing output file.
+        e.status = 'removal'
+        return
     name = os.path.normpath(e.path)
     if not _is_safe_path(name):
         # '.' (package root) and any odd path: skip, never fatal. We never write
@@ -475,6 +480,7 @@ def _summarize(idb: str, entries: list[Entry], missing: list[str],
     link_skip = sum(1 for e in links if e.status in ('link-skip', 'link-disabled'))
     badpath = sum(1 for e in entries if e.status == 'skip-path')
     special = sum(1 for e in entries if e.status == 'special')
+    removals = sum(1 for e in entries if e.status == 'removal')
     werr = sum(1 for e in entries if e.status == 'write-error')
 
     name = os.path.basename(idb)
@@ -505,6 +511,8 @@ def _summarize(idb: str, entries: list[Entry], missing: list[str],
         lines.append(f"  paths skipped: {badpath} (e.g. package root '.')")
     if special:
         lines.append(f"  device/special nodes skipped: {special}")
+    if removals:
+        lines.append(f"  removal records skipped: {removals}")
     if extracted and elapsed > 0:
         mb = nbytes / 1_000_000
         rate = f", {mb / elapsed:.1f} MB/s" if elapsed > 0 else ""
